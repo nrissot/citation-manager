@@ -13,6 +13,7 @@ import {
 	SampleSettingTab,
 } from './settings.js';
 
+// basic fields that we expect to find in most entries.
 export interface BibEntry {
 	label:string;
 	title:string;
@@ -24,8 +25,10 @@ export interface BibEntry {
 	keywords:string[]|undefined;
 }
 
-// GLOBAL VARIABLES
-let ALL_ENTRIES:BibEntry[] = [ ];
+export interface Property {
+	key:string;
+	value: string|string[]; 
+}
 
 // Remember to rename these classes and interfaces!
 
@@ -37,20 +40,62 @@ export default class CitationManagerPlugin extends Plugin {
 	/** The current settings, loaded in {@link CitationManagerPlugin.onload}. */
 	settings!: CitationManagerSettings;
 
-	async openCitationPickerModal(entries:BibEntry[]):Promise<BibEntry|null> {
-		return new Promise((resolve) => {
-			new CitationPickerModal(this.app, resolve, entries).open();
-		});
-	}
-
 	async selectCitation():Promise<BibEntry|null> {
-		const list = await this.parseBib();
+		const list = await this.parseAllEntries();
 		if (list === null) {
 			new Notice("Unable to load bibliography file, please update the path in the settings.");
 			return null;
 		}
-		ALL_ENTRIES = list;
-		return this.openCitationPickerModal(ALL_ENTRIES);
+		return new Promise((resolve) => {
+			new CitationPickerModal(this.app, resolve, list).open();
+		});;
+	}
+
+	async selectProperty(citationKey:string, ignoreAll:string[] = []):Promise<Property|null> {
+		let list = await this.parseOneEntry(citationKey);
+		if (list === null) {
+			new Notice("Unable to find the entry in the bibliography file.");
+			return null;
+		}
+		list = (list.filter(e => !(ignoreAll.contains(e.key))))
+		if (list.length === 0) {
+			new Notice("No other properties to add.")
+			return null;
+		}
+
+		return new Promise((resolve) => {
+			new PropertyPickerModal(this.app, resolve, list).open();
+		});;
+	}
+
+	async createLiteratureNoteFromEntry(entry:BibEntry): Promise<TFile> {
+		let content = `## ${entry.title}\n`;
+		if (entry.abstract !== undefined) {
+			content += `\n> **Abstract**: ${entry.abstract}\n\n`
+		}
+		const file = await this.app.vault.create(`${this.settings.outputDir}${this.settings.outputDir.endsWith('/') ? '' : '/'}${entry.label}.md`, content);
+		await this.app.fileManager.processFrontMatter(file, (fm) => {
+			fm.title = entry.title;
+			fm.authors = entry.authors;
+			if (entry.date !== undefined) {
+				fm.date = entry.date;
+			}
+			if (entry.doi !== undefined) {
+				fm.doi = entry.doi;
+			}
+			if (entry.url !== undefined) {
+				fm.url = entry.url;
+			}
+			if (entry.keywords !== undefined) {
+				fm.keywords = entry.keywords;
+			}
+			fm.tags = ["literature-note"];
+			if (this.settings.includeEmptyFileProp) {
+				fm.file = '';
+			}
+		})
+		new Notice(`file created: ${file.path}`)
+		return file
 	}
 
 	async openLiteratureNoteCommand() {
@@ -60,35 +105,77 @@ export default class CitationManagerPlugin extends Plugin {
 		}
 		let file = this.app.vault.getMarkdownFiles().find(e => e.basename === selection.label)
 		if (file === undefined) {
-			// create note
-			let content = `## ${selection.title}\n`;
-			if (selection.abstract !== undefined) {
-				content += `\n> **Abstract**: ${selection.abstract}\n\n`
-			}
-			file = await this.app.vault.create(`${this.settings.outputDir}${this.settings.outputDir.endsWith('/') ? '' : '/'}${selection.label}.md`, content);
-			await this.app.fileManager.processFrontMatter(file, (fm) => {
-				fm.title = selection.title;
-				fm.authors = selection.authors;
-				if (selection.date !== undefined) {
-					fm.plublication_date = selection.date;
-				}
-				if (selection.doi !== undefined) {
-					fm.doi = selection.doi;
-				}
-				if (selection.url !== undefined) {
-					fm.url = selection.url;
-				}
-				if (selection.keywords !== undefined) {
-					fm.keywords = selection.keywords;
-				}
-				fm.tags = ["literature-note"]
-			})
+			file = await this.createLiteratureNoteFromEntry(selection)
 		}
 		let leaf = this.app.workspace.getLeaf('tab')
 		await leaf.openFile(file);
 		if (this.settings.autofocus) {
 			this.app.workspace.setActiveLeaf(leaf, {focus: true});
 		}
+	}
+
+	async citeLiteratureNoteCommand() {
+		let current_file = this.app.workspace.getActiveFile()
+		if (current_file === null || current_file.extension !== 'md') {
+			new Notice("No markdown file opened")
+			return;
+		}
+
+		let selection = await this.selectCitation()
+		if (selection === null) {
+			return;
+		}
+		let file = this.app.vault.getMarkdownFiles().find(e => e.basename === selection.label)
+		if (file === undefined) {
+			file = await this.createLiteratureNoteFromEntry(selection)
+		}
+
+		if (this.settings.openNoteWhenCiting) {
+			let leaf = this.app.workspace.getLeaf('tab')
+			await leaf.openFile(file);
+		}
+
+		const selected_text = this.app.workspace.activeEditor?.editor?.getSelection()
+		let markdown_link = ''
+		if (selected_text !== undefined && selected_text !== "") {
+			markdown_link = this.app.fileManager.generateMarkdownLink(file, (current_file.parent !== null) ? current_file.parent?.path : '/', "", selected_text)
+		} else {
+			markdown_link = this.app.fileManager.generateMarkdownLink(file, (current_file.parent !== null) ? current_file.parent?.path : '/')
+		}
+
+		const what_happened = this.app.workspace.activeEditor?.editor?.replaceSelection(markdown_link)
+	}
+
+	async addEntryPropertyCommand() {
+		const current_file = this.app.workspace.getActiveFile();
+		if (current_file === null || current_file.extension !== 'md') {
+			new Notice("No markdown file opened")
+			return;
+		}
+		let frontmatter:string[] = [ ]
+
+		if (! this.settings.allowPropertyOverride) {
+			frontmatter = Object.keys(this.app.metadataCache.getFileCache(current_file)?.frontmatter ?? {})
+			.map(e => {switch(e) {
+				case 'authors':
+					return 'author'
+					default:
+						return e;
+				}})
+		}
+		
+		const selection = await this.selectProperty(current_file.basename.replace('@', ''), frontmatter)
+		if (selection === null) {
+			return;
+		}
+
+		if (selection.key === 'author') {
+			selection.key = 'authors';
+		}
+
+		await this.app.fileManager.processFrontMatter(current_file, (fm) => {
+			fm[selection.key] = selection.value;
+		});
 	}
 
 	/**
@@ -107,8 +194,29 @@ export default class CitationManagerPlugin extends Plugin {
 			},
 		});
 
+		this.addCommand({
+			id: 'cite-literature-note',
+			name: 'Cite Literature Note',
+			callback: async () => {
+				await this.citeLiteratureNoteCommand();
+			},
+		});
+
+		this.addCommand({
+			id: 'add-entry-property',
+			name: 'Add Entry Property',
+			callback: async () => {
+				await this.addEntryPropertyCommand()
+			}
+		})
+
 		this.addRibbonIcon("scroll", "Open Literature Note", async (evt)=> {
 			await this.openLiteratureNoteCommand();
+		});
+
+		
+		this.addRibbonIcon("bug", "Debug", async (evt)=> {
+			await this.addEntryPropertyCommand();
 		});
 		
 
@@ -139,14 +247,21 @@ export default class CitationManagerPlugin extends Plugin {
 		await this.saveData(this.settings);
 	}
 
-	async parseBib():Promise<BibEntry[] | null> {
+	async getBibliographyFileContent():Promise<string|null> {
 		const file = this.app.vault.getFileByPath(this.settings.bibliography);
 		if (!(file instanceof TFile)) {
 			console.error(`this path aint good boss: ${this.settings.bibliography}`);
 			return null;
 		}
+		return this.app.vault.cachedRead(file);
+	}
 
-		const text = await this.app.vault.cachedRead(file);
+	async parseAllEntries():Promise<BibEntry[] | null> {
+		const text = await this.getBibliographyFileContent()
+		if (text === null) {
+			return null;
+		}
+		
 		const items = text.split("@").filter(l => l!=="").map(e => e.trim().split('\n').map(e => e.trim()).filter(e => e !== "}").map(e => e.contains("=") ? e : e.split("{")[1]))
 		const entries:BibEntry[] = [ ];
 		items.forEach(item => {
@@ -165,7 +280,7 @@ export default class CitationManagerPlugin extends Plugin {
 			};
 			newEntry.label = '@' + item[0].replaceAll(',', '').trim();
 			let title = item.find(e => e?.startsWith("title ="));
-			title = title !== undefined ? title.split('=')[1]?.replaceAll('{', '').replaceAll('}', '').trim() : undefined;
+			title = title !== undefined ? title.split('=')[1]?.replaceAll(/{|}/gm, '').trim() : undefined;
 			if (title === undefined) {
 				return;
 			}
@@ -175,7 +290,7 @@ export default class CitationManagerPlugin extends Plugin {
 			newEntry.title = title
 
 			let authors = item.find(e => e?.startsWith("author ="));
-			let authors_list = authors !== undefined ? authors.replaceAll("author =", '').replaceAll('{', '').replaceAll('}', '').split(' and ').map(e => e.trim()) : undefined;
+			let authors_list = authors !== undefined ? authors.replaceAll("author =", '').replaceAll(/{|}/gm, '').split(' and ').map(e => e.trim()) : undefined;
 			if (authors_list === undefined) {
 				return;
 			}
@@ -191,23 +306,36 @@ export default class CitationManagerPlugin extends Plugin {
 			newEntry.authors = authors_list
 
 			let abstract = item.find(e => e?.startsWith('abstract ='));
-			newEntry.abstract = abstract !== undefined ? abstract.split('=')[1]?.replaceAll('}', '').replaceAll('{', '').trim(): undefined;
+			newEntry.abstract = abstract !== undefined ? abstract.split('=')[1]?.replaceAll(/{|}/gm, '').replaceAll(/,$/gm, '').trim(): undefined;
 			
 			let date = item.find(e => e?.startsWith('date ='));
-			newEntry.date = date !== undefined ? date.split('=')[1]?.replaceAll('}', '').replaceAll('{', '').trim(): undefined;
+			newEntry.date = date !== undefined ? date.split('=')[1]?.replaceAll(/{|}/gm, '').replaceAll(/,$/gm, '').trim(): undefined;
 			
 			let doi = item.find(e => e?.startsWith('doi ='));
-			newEntry.doi = doi !== undefined ? doi.split('=')[1]?.replaceAll('}', '').replaceAll('{', '').trim(): undefined;
+			newEntry.doi = doi !== undefined ? doi.split('=')[1]?.replaceAll(/{|}/gm, '').replaceAll(/,$/gm, '').trim(): undefined;
 			
 			let url = item.find(e => e?.startsWith('url ='));
-			newEntry.url = url !== undefined ? url.split('=')[1]?.replaceAll('}', '').replaceAll('{', '').trim(): undefined;
+			newEntry.url = url !== undefined ? url.split('=')[1]?.replaceAll(/{|}/gm, '').replaceAll(/,$/gm, '').trim(): undefined;
 			
 			let keywords = item.find(e => e?.startsWith('keywords ='));
-			newEntry.keywords = keywords !== undefined ? keywords.split('=')[1]?.replaceAll('}', '').replaceAll('{', '').split(',').map(e => e.trim()): undefined; 
+			newEntry.keywords = keywords !== undefined ? keywords.split('=')[1]?.replaceAll(/{|}/gm, '').replaceAll(/,$/gm, '').split(',').map(e => e.trim()): undefined; 
 			
 			entries.push(newEntry)
 		});
 		return entries;
+	}
+
+	async parseOneEntry(key:string): Promise<Property[]|null> {
+		const text = await this.getBibliographyFileContent();
+		if (text === null) {
+			return null;
+		}
+		const entry= text.split('@').find((e) => e.contains(key))
+		if (entry === undefined) {
+			return null;
+		}
+
+		return entry.split("\n").map(e => e.split("=").map(a => a.replaceAll(/{|}/gm, '').replaceAll(/,$/gm, '').trim())).filter(e => e.length > 1).map(e => ({key: e[0] === undefined ? "undefined" : e[0], value: e[1] === undefined ? "undefined" :  e[1]}));
 	}
 }
 
@@ -258,4 +386,50 @@ export class CitationPickerModal extends FuzzySuggestModal<BibEntry> {
 		}
 	}
 		
+}
+
+export class PropertyPickerModal extends FuzzySuggestModal<Property> {
+	private resolve: (val:Property|null) => void;
+	private properties: Property[];
+	private selected:boolean = false;
+
+	constructor(app:App, resolve:(val:Property|null)=>void, properties:Property[]) {
+		super(app);
+		this.setPlaceholder("Select an entry property...")
+		this.resolve = resolve;
+		this.properties = properties;
+	}
+
+	getItems(): Property[] {
+		return this.properties;
+	}
+	
+	getItemText(item: Property): string {
+		// will match on label, title & author
+		return `${item.key}*${item.value}`
+	}
+
+	renderSuggestion(match: FuzzyMatch<Property>, el: HTMLElement): void {
+		const keyEl = el.createDiv();
+		renderResults(keyEl, match.item.key, match.match);
+
+		const valueEl = el.createEl('small');
+		let offset = -(match.item.key.length + 1);
+		renderResults(valueEl, String(match.item.value), match.match, offset);
+	}
+
+	selectSuggestion(match: FuzzyMatch<Property>, evt: MouseEvent | KeyboardEvent): void {
+		this.selected = true;
+		super.selectSuggestion(match, evt);
+	}
+
+	onChooseItem(item: Property, evt: MouseEvent | KeyboardEvent): void {
+		this.resolve(item)
+	}
+
+	onClose(): void {
+		if (!this.selected) {
+			this.resolve(null);
+		}
+	}
 }
