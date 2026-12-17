@@ -1,7 +1,7 @@
 {
 	"id": "citation-manager",
 	"name": "Citation Manager",
-	"version": "1.1.0",
+	"version": "1.0.0",
 	"minAppVersion": "1.13.0",
 	"description": "Automatically create litterature notes entry from a bibtex file.",
 	"author": "nrissot",

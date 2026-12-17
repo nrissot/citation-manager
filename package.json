@@ -1,6 +1,6 @@
 {
 	"name": "citation-manager",
-	"version": "1.1.0",
+	"version": "1.0.0",
 	"description": "Automatically create litterature notes entry from a bibtex file",
 	"main": "main.js",
 	"type": "module",
